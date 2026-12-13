@@ -1,6 +1,7 @@
 import "dotenv/config";
 import express from "express";
 import cors from "cors";
+import { limitPerIp, str } from "./guard.js";
 import Anthropic from "@anthropic-ai/sdk";
 import type { CapsuleAnswers, IdentitySnapshot } from "../src/state/capsule.js";
 import {
@@ -31,8 +32,13 @@ if (!apiKey) {
 const anthropic = apiKey ? new Anthropic({ apiKey }) : null;
 
 const app = express();
+// Behind Vercel's proxy, so req.ip is the real client address.
+app.set("trust proxy", 1);
 app.use(cors());
-app.use(express.json({ limit: "10mb" }));
+// Answers and chat turns are small text; 10mb let anyone POST huge bodies at the AI endpoints.
+app.use(express.json({ limit: "200kb" }));
+// Every POST under /api calls a paid model (or the voice service).
+app.post("/api/*", limitPerIp("api", 40));
 
 function extractJson<T>(text: string): T {
   const cleaned = text
@@ -79,6 +85,9 @@ app.post("/api/snapshot", async (req, res) => {
 
 app.post("/api/chat", async (req, res) => {
   try {
+    if (str(req.body?.question, 500) === null || !Array.isArray(req.body?.history) || req.body.history.length > 40) {
+      return res.status(400).json({ error: "Invalid request" });
+    }
     const { answers, snapshot, question, history } = req.body as {
       answers: CapsuleAnswers;
       snapshot: IdentitySnapshot;
@@ -120,6 +129,7 @@ app.get("/api/voice", (_req, res) => {
 
 app.post("/api/tts", async (req, res) => {
   const { text } = req.body as { text: string };
+  if (str(text, 600) === null) return res.status(400).json({ error: "text must be a string of at most 600 characters" });
   if (!liveVoiceReady() || !text?.trim()) return res.status(503).json({ error: "live voice not configured" });
   try {
     const mp3 = await synthesize(text);
